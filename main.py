@@ -1,394 +1,386 @@
-#!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
-"""CAUGHT RED-PAWED - gravy muzzle, turkey leg, ruined Christmas.
+"""I WAS ASLEEP - a guilty Christmas dog, drawn with pure stdlib.
 
-One 1024x1024 PNG, stdlib only, flat vector-style shapes on a 2x
-supersampled canvas box-downscaled for clean edges.
-New composition (resubmit): the dog fills the foreground and stares at
-the camera with fake innocence while the evidence convicts him - gravy
-dripping off his muzzle, a turkey drumstick clamped in his mouth, one
-paw planted squarely on a dinner plate, gravy paw-prints across the
-tablecloth, tipped gravy boat and wine glass, peas everywhere, and the
-picked-over turkey on its platter beside the Christmas tree.
+Composition (total redesign, not a variant of the gravy-muzzle version):
+the dog sits at the head of the ruined Christmas table, paws raised in
+surrender, side-eyeing the viewer under a tilted halo and a slipped Santa
+hat. Its sweater is stretched over an enormous round belly, one button
+already popped and flying. In front of it: a completely empty silver
+platter (one wishbone left), spilled peas, a broken plate, cranberry
+splats and a pawprint trail across the tablecloth. A big banner carries
+the alibi: "I WAS ASLEEP."
+
+Renderer: scanline shape fills on a 2x supersampled RGB framebuffer,
+box-downsampled to 1024x1024 and written as a zlib PNG. No PIL, no assets.
 """
-import math, os, random, struct, sys, zlib
+import math
+import os
+import struct
+import zlib
 
-S = 2
-W = H = 1024 * S
-random.seed(2512)
-
-
-class Canvas:
-    def __init__(self):
-        self.buf = bytearray(W * H * 3)
-
-    def span(self, y, x0, x1, col):
-        if y < 0 or y >= H:
-            return
-        x0 = max(0, int(x0)); x1 = min(W - 1, int(x1))
-        if x1 < x0:
-            return
-        i = (y * W + x0) * 3
-        n = x1 - x0 + 1
-        if len(col) == 3:
-            self.buf[i:i + n * 3] = bytes(col) * n
-        else:
-            a = col[3] / 255.0; b = 1 - a
-            r, g, bl = col[0], col[1], col[2]
-            buf = self.buf
-            for k in range(i, i + n * 3, 3):
-                buf[k] = int(r * a + buf[k] * b)
-                buf[k + 1] = int(g * a + buf[k + 1] * b)
-                buf[k + 2] = int(bl * a + buf[k + 2] * b)
-
-    def vgrad(self, y0, y1, top, bot):
-        for y in range(int(y0 * S), int(y1 * S)):
-            t = (y / S - y0) / max(1, y1 - y0)
-            col = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
-            self.span(y, 0, W - 1, col)
-
-    def rect(self, x, y, w, h, col):
-        for yy in range(int(y * S), int((y + h) * S)):
-            self.span(yy, x * S, (x + w) * S - 1, col)
-
-    def ellipse(self, cx, cy, rx, ry, col):
-        for yy in range(int((cy - ry) * S), int((cy + ry) * S) + 1):
-            dy = (yy / S - cy) / ry
-            if abs(dy) > 1:
-                continue
-            dx = rx * math.sqrt(1 - dy * dy)
-            self.span(yy, (cx - dx) * S, (cx + dx) * S, col)
-
-    def circle(self, cx, cy, r, col):
-        self.ellipse(cx, cy, r, r, col)
-
-    def poly(self, pts, col):
-        ys = [p[1] for p in pts]
-        for yy in range(int(min(ys) * S), int(max(ys) * S) + 1):
-            y = yy / S
-            xs = []
-            for i in range(len(pts)):
-                x1, y1 = pts[i]; x2, y2 = pts[(i + 1) % len(pts)]
-                if (y1 <= y < y2) or (y2 <= y < y1):
-                    xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-            xs.sort()
-            for i in range(0, len(xs) - 1, 2):
-                self.span(yy, xs[i] * S, xs[i + 1] * S, col)
-
-    def rrect(self, x, y, w, h, r, col):
-        self.rect(x + r, y, w - 2 * r, h, col)
-        self.rect(x, y + r, w, h - 2 * r, col)
-        for cx, cy in ((x + r, y + r), (x + w - r, y + r),
-                       (x + r, y + h - r), (x + w - r, y + h - r)):
-            self.circle(cx, cy, r, col)
-
-    def line(self, x1, y1, x2, y2, w, col):
-        dx, dy = x2 - x1, y2 - y1
-        L = math.hypot(dx, dy) or 1
-        nx, ny = -dy / L * w / 2, dx / L * w / 2
-        self.poly([(x1 + nx, y1 + ny), (x2 + nx, y2 + ny),
-                   (x2 - nx, y2 - ny), (x1 - nx, y1 - ny)], col)
-        self.circle(x1, y1, w / 2, col)
-        self.circle(x2, y2, w / 2, col)
-
-    def curve(self, pts, w, col):
-        for i in range(len(pts) - 1):
-            self.line(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], w, col)
-
-    def arc(self, cx, cy, rx, ry, a0, a1, w, col):
-        pts = []
-        steps = max(8, int(abs(a1 - a0) / 0.12))
-        for i in range(steps + 1):
-            a = a0 + (a1 - a0) * i / steps
-            pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
-        self.curve(pts, w, col)
-
-    def bez(self, p0, p1, p2, w, col):
-        pts = []
-        for i in range(25):
-            t = i / 24
-            x = (1 - t) ** 2 * p0[0] + 2 * (1 - t) * t * p1[0] + t * t * p2[0]
-            y = (1 - t) ** 2 * p0[1] + 2 * (1 - t) * t * p1[1] + t * t * p2[1]
-            pts.append((x, y))
-        self.curve(pts, w, col)
-
-    def save(self, path):
-        out = bytearray(1024 * 1024 * 3)
-        buf = self.buf
-        for y in range(1024):
-            r0 = (2 * y) * W * 3; r1 = (2 * y + 1) * W * 3
-            o = y * 1024 * 3
-            for x in range(1024):
-                i0 = r0 + 6 * x; i1 = r1 + 6 * x; j = o + 3 * x
-                out[j] = (buf[i0] + buf[i0 + 3] + buf[i1] + buf[i1 + 3]) >> 2
-                out[j + 1] = (buf[i0 + 1] + buf[i0 + 4] + buf[i1 + 1] + buf[i1 + 4]) >> 2
-                out[j + 2] = (buf[i0 + 2] + buf[i0 + 5] + buf[i1 + 2] + buf[i1 + 5]) >> 2
-        raw = b''.join(b'\x00' + bytes(out[y * 3072:(y + 1) * 3072]) for y in range(1024))
-
-        def chunk(tag, data):
-            c = struct.pack('>I', len(data)) + tag + data
-            return c + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
-
-        png = (b'\x89PNG\r\n\x1a\n'
-               + chunk(b'IHDR', struct.pack('>IIBBBBB', 1024, 1024, 8, 2, 0, 0, 0))
-               + chunk(b'IDAT', zlib.compress(raw, 9))
-               + chunk(b'IEND', b''))
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(path, 'wb') as f:
-            f.write(png)
-        return len(png)
+SS = 2
+W = H = 1024
+SW, SH = W * SS, H * SS
+px = bytearray(SW * SH * 3)
 
 
-# ---------- palette ----------
-WALL = (30, 92, 70); WALL_D = (20, 68, 52)
-PINE = (24, 110, 62); PINE_D = (16, 82, 46); PINE_L = (44, 140, 82)
-RED = (214, 40, 52); RED_D = (168, 28, 40); GOLD = (246, 188, 52)
-CREAM = (252, 244, 224); CLOTH = (250, 240, 218); CLOTH_D = (228, 210, 180)
-FUR = (216, 150, 82); FUR_D = (178, 112, 54); FUR_L = (240, 190, 122)
-MUZZLE = (250, 226, 186); INK = (44, 30, 24); WHITE = (252, 250, 244)
-GRAVY = (122, 66, 30); GRAVY_D = (92, 46, 20); TURKEY = (176, 96, 44)
-TURKEY_D = (138, 68, 30); WINE = (150, 26, 48); PEA = (84, 176, 72)
-CARROT = (246, 132, 40); SILVER = (200, 208, 216); BLUE = (64, 130, 220)
+def _span(x0, x1, y, c, a=255):
+    if y < 0 or y >= SH:
+        return
+    x0 = max(0, int(x0))
+    x1 = min(SW - 1, int(x1))
+    if x1 < x0:
+        return
+    base = (y * SW + x0) * 3
+    n = x1 - x0 + 1
+    if a >= 255:
+        px[base:base + n * 3] = bytes(c) * n
+    else:
+        ia = 255 - a
+        for i in range(n):
+            j = base + i * 3
+            px[j] = (c[0] * a + px[j] * ia) // 255
+            px[j + 1] = (c[1] * a + px[j + 1] * ia) // 255
+            px[j + 2] = (c[2] * a + px[j + 2] * ia) // 255
 
 
-def star(c, cx, cy, r, col):
+def rect(x, y, w, h, c, a=255):
+    for yy in range(int(y * SS), int((y + h) * SS)):
+        _span(x * SS, (x + w) * SS - 1, yy, c, a)
+
+
+def ellipse(cx, cy, rx, ry, c, a=255):
+    cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+    for yy in range(int(cy - ry), int(cy + ry) + 1):
+        t = (yy - cy) / ry
+        if abs(t) > 1:
+            continue
+        dx = rx * math.sqrt(1 - t * t)
+        _span(cx - dx, cx + dx, yy, c, a)
+
+
+def poly(points, c, a=255):
+    pts = [(x * SS, y * SS) for x, y in points]
+    ys = [p[1] for p in pts]
+    for yy in range(int(min(ys)), int(max(ys)) + 1):
+        xs = []
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            if (y1 <= yy < y2) or (y2 <= yy < y1):
+                xs.append(x1 + (yy - y1) * (x2 - x1) / (y2 - y1))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            _span(xs[i], xs[i + 1], yy, c, a)
+
+
+def rellipse(cx, cy, rx, ry, deg, c, a=255):
+    """Rotated ellipse as a filled polygon."""
+    th = math.radians(deg)
+    pts = []
+    for i in range(48):
+        t = 2 * math.pi * i / 48
+        ex, ey = rx * math.cos(t), ry * math.sin(t)
+        pts.append((cx + ex * math.cos(th) - ey * math.sin(th),
+                    cy + ex * math.sin(th) + ey * math.cos(th)))
+    poly(pts, c, a)
+
+
+def line(x1, y1, x2, y2, w, c, a=255):
+    steps = max(2, int(math.hypot(x2 - x1, y2 - y1) / 2))
+    for i in range(steps + 1):
+        t = i / steps
+        ellipse(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, w / 2, w / 2, c, a)
+
+
+def arc(cx, cy, rx, ry, start, end, w, c, a=255):
+    steps = max(8, int(abs(end - start) * max(rx, ry) / 220))
+    prev = None
+    for i in range(steps + 1):
+        t = math.radians(start + (end - start) * i / steps)
+        p = (cx + rx * math.cos(t), cy + ry * math.sin(t))
+        if prev:
+            line(prev[0], prev[1], p[0], p[1], w, c, a)
+        prev = p
+
+
+def star(cx, cy, r, c, a=255):
     pts = []
     for i in range(10):
-        a = -math.pi / 2 + i * math.pi / 5
+        t = -math.pi / 2 + i * math.pi / 5
         rr = r if i % 2 == 0 else r * 0.45
-        pts.append((cx + rr * math.cos(a), cy + rr * math.sin(a)))
-    c.poly(pts, col)
+        pts.append((cx + rr * math.cos(t), cy + rr * math.sin(t)))
+    poly(pts, c, a)
 
 
-def ornament(c, x, y, r, col):
-    c.circle(x, y, r, col)
-    c.circle(x - r * 0.35, y - r * 0.35, r * 0.32, (255, 255, 255, 170))
+FONT = {
+    'A': ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
+    'B': ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
+    'C': ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
+    'D': ("11100", "10010", "10001", "10001", "10001", "10010", "11100"),
+    'E': ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
+    'F': ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
+    'G': ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
+    'H': ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
+    'I': ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
+    'L': ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
+    'M': ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
+    'O': ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
+    'P': ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
+    'R': ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
+    'S': ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
+    'T': ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
+    'U': ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
+    'W': ("10001", "10001", "10001", "10101", "10101", "11011", "10001"),
+    'X': ("10001", "01010", "00100", "00100", "00100", "01010", "10001"),
+    '.': ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
+    ' ': ("00000",) * 7,
+}
 
 
-def background(c):
-    c.vgrad(0, 830, WALL, WALL_D)
-    c.ellipse(580, 420, 440, 410, (255, 224, 150, 34))    # warm lamplight
-    c.rect(0, 830, 1024, 194, (128, 78, 44))              # floor
-    for i in range(6):
-        c.line(0, 846 + i * 32, 1024, 846 + i * 32, 4, (102, 60, 32))
-    # garland swag with lights across the top
-    cols = [RED, GOLD, BLUE, (244, 114, 160), (120, 230, 150)]
-    for x0, x1 in ((-20, 512), (512, 1044)):
-        pts = []
-        for i in range(33):
-            t = i / 32
-            pts.append((x0 + (x1 - x0) * t, 8 + 300 * t * (1 - t)))
-        c.curve(pts, 15, PINE_D)
-        c.curve(pts, 8, PINE)
-        for i in range(9):
-            t = (i + 0.5) / 9
-            x = x0 + (x1 - x0) * t; y = 8 + 300 * t * (1 - t)
-            ornament(c, x, y + 12, 11, cols[i % len(cols)])
-    # wreath, top right
-    c.circle(898, 238, 84, PINE_D); c.circle(898, 238, 72, PINE)
-    c.circle(898, 238, 44, WALL_D)
-    for i in range(10):
-        a = i / 10 * 6.283
-        ornament(c, 898 + 60 * math.cos(a), 238 + 60 * math.sin(a), 10,
-                 RED if i % 2 else GOLD)
-    c.poly([(898, 322), (862, 288), (862, 340)], RED)     # bow
-    c.poly([(898, 322), (934, 288), (934, 340)], RED)
-    c.circle(898, 316, 13, RED_D)
+def text(cx, cy, s, scale, c, shadow=None):
+    w = len(s) * 6 * scale - scale
+    x = cx - w / 2
+    y = cy - 7 * scale / 2
+    for ch in s:
+        glyph = FONT[ch]
+        for row in range(7):
+            for col in range(5):
+                if glyph[row][col] == '1':
+                    if shadow:
+                        rect(x + col * scale + 3, y + row * scale + 3,
+                             scale, scale, shadow)
+                    rect(x + col * scale, y + row * scale, scale, scale, c)
+        x += 6 * scale
 
 
-def tree(c):
-    cx = 158
-    c.rect(cx - 20, 700, 40, 70, (110, 66, 38))
-    tiers = [(86, 150, 330), (122, 290, 480), (158, 430, 640), (188, 560, 790)]
-    for half, top, bot in tiers:
-        c.poly([(cx, top), (cx - half, bot), (cx + half, bot)], PINE_D)
-        c.poly([(cx, top + 16), (cx - half * 0.82, bot - 14), (cx + half * 0.82, bot - 14)], PINE)
-    # tinsel arcs + ornaments + lights
-    cols = [RED, GOLD, BLUE, (244, 114, 160), WHITE]
-    for k, (half, top, bot) in enumerate(tiers):
-        c.arc(cx, top + 40, half * 0.72, (bot - top) * 0.52, 0.25, 2.9, 6, GOLD)
-        for i in range(6):
-            t = (i + 0.5) / 6
-            x = cx - half * 0.78 + 2 * half * 0.78 * t
-            y = top + (bot - top) * (0.35 + 0.5 * abs(t - 0.5) * 2) + random.uniform(-8, 8)
-            ornament(c, x, y, 12, cols[(i + k) % len(cols)])
-    star(c, cx, 118, 40, GOLD)
-    star(c, cx, 118, 24, (255, 226, 130))
-    # gifts under the tree
-    for x, y, w, h, col, rib in ((52, 806, 96, 74, RED, GOLD),
-                                 (150, 826, 84, 60, BLUE, WHITE),
-                                 (96, 764, 70, 52, (140, 84, 200), GOLD)):
-        c.rrect(x, y, w, h, 8, col)
-        c.rect(x + w / 2 - 7, y, 14, h, rib)
-        c.rect(x, y + 12, w, 10, rib)
+# palette - saturated, mid-bright, almost no near-black
+WALL_T, WALL_B = (146, 32, 40), (196, 58, 44)
+CREAM = (255, 243, 214)
+GOLD = (238, 166, 66)
+GOLD_D = (196, 116, 40)
+BROWN = (122, 72, 34)
+DARK = (58, 34, 24)
+RED = (206, 34, 44)
+GREEN = (24, 128, 66)
+GREEN_D = (16, 96, 50)
+PINK = (244, 140, 140)
+SILVER = (196, 206, 216)
+SILVER_D = (140, 154, 168)
 
 
-def table(c):
-    # tabletop in perspective + front drape
-    c.poly([(70, 668), (954, 668), (1024, 892), (0, 892)], CLOTH)
-    c.poly([(0, 892), (1024, 892), (1024, 1024), (0, 1024)], CLOTH_D)
-    for x in range(60, 1024, 92):                          # drape folds
-        c.line(x, 900, x - 14, 1024, 7, (206, 186, 152))
-    c.line(0, 892, 1024, 892, 8, (206, 186, 152))
-    # red runner down the middle
-    c.poly([(452, 668), (724, 668), (800, 892), (376, 892)], RED_D)
-    c.poly([(470, 668), (706, 668), (776, 892), (400, 892)], RED)
-    c.line(470, 668, 400, 892, 5, GOLD); c.line(706, 668, 776, 892, 5, GOLD)
+def background():
+    for y in range(H):
+        t = y / H
+        c = tuple(int(WALL_T[i] + (WALL_B[i] - WALL_T[i]) * t)
+                  for i in range(3))
+        rect(0, y, W, 1, c)
+    # wallpaper dots
+    for yy in range(150, 720, 72):
+        for xx in range(36 + (yy // 72 % 2) * 36, W, 72):
+            ellipse(xx, yy, 5, 5, (255, 210, 150), 70)
+    # Christmas trees flanking the dog
+    for cx, flip in ((86, 1), (938, -1)):
+        for i, (ty, tw) in enumerate(((210, 150), (330, 190), (470, 230))):
+            poly([(cx, ty), (cx - tw / 2, ty + 190), (cx + tw / 2, ty + 190)],
+                 GREEN if i % 2 == 0 else GREEN_D)
+        for ox, oy, oc in ((-40, 330, RED), (34, 400, (255, 196, 40)),
+                           (-58, 520, (80, 190, 255)), (52, 580, RED),
+                           (0, 470, (255, 140, 200)), (-30, 640, (255, 196, 40))):
+            ellipse(cx + ox * flip, oy, 15, 15, oc)
+            ellipse(cx + ox * flip - 5, oy - 5, 5, 5, (255, 255, 255), 200)
+        star(cx, 196, 26, (255, 205, 55))
+    # garland swag across the top
+    arc(512, -60, 560, 210, 25, 155, 16, GREEN)
+    for i in range(13):
+        t = math.radians(32 + i * 9.6)
+        ellipse(512 + 560 * math.cos(t), -60 + 210 * math.sin(t), 11, 11,
+                RED if i % 2 else (255, 196, 40))
 
 
-def dog(c):
-    # torso behind the table, chest cream
-    c.ellipse(600, 700, 218, 205, FUR)
-    c.ellipse(600, 720, 138, 160, MUZZLE)
-    c.ellipse(600, 700, 218, 205, (0, 0, 0, 0))
-    # long floppy ears framing the face
-    c.ellipse(416, 438, 62, 158, FUR_D)
-    c.ellipse(784, 438, 62, 158, FUR_D)
-    c.ellipse(428, 452, 40, 128, (150, 90, 42))
-    c.ellipse(772, 452, 40, 128, (150, 90, 42))
-    # head - huge, centre frame
-    c.ellipse(600, 372, 192, 178, FUR)
-    c.ellipse(600, 300, 168, 118, FUR_L)                  # forehead light
-    c.ellipse(600, 372, 192, 178, (0, 0, 0, 0))
-    c.ellipse(600, 452, 150, 112, FUR)
-    # Santa hat flopped sideways on top: big red cone, white brim, pom
-    c.poly([(448, 254), (606, 104), (752, 292), (652, 262)], RED)
-    c.poly([(448, 254), (606, 104), (640, 190), (540, 262)], (232, 66, 76))
-    c.line(440, 260, 666, 240, 46, WHITE)                 # brim
-    c.circle(754, 296, 36, WHITE); c.circle(740, 282, 14, (255, 255, 255))
-    # guilty eyes: huge whites, pupils slid sideways away from the turkey
-    for cx in (520, 680):
-        c.ellipse(cx, 356, 44, 50, WHITE)
-        c.circle(cx - 20, 348, 21, INK)
-        c.circle(cx - 27, 340, 7, WHITE)
-    # worried raised brows, inner ends up
-    c.line(472, 292, 556, 276, 15, FUR_D)
-    c.line(728, 292, 644, 276, 15, FUR_D)
-    # muzzle + nose
-    c.ellipse(600, 486, 122, 86, MUZZLE)
-    c.ellipse(600, 486, 122, 86, (0, 0, 0, 0))
-    c.ellipse(600, 442, 48, 35, INK)
-    c.ellipse(584, 430, 16, 10, (140, 130, 125))
-    c.line(600, 474, 600, 500, 7, FUR_D)
-    # gravy smeared round the mouth - the smoking gun
-    c.ellipse(548, 524, 32, 20, GRAVY)
-    c.ellipse(648, 530, 28, 18, GRAVY)
-    c.ellipse(600, 550, 36, 15, GRAVY_D)
-    c.line(576, 554, 574, 582, 10, GRAVY)                 # short drips
-    c.line(622, 556, 626, 586, 9, GRAVY)
-    c.circle(574, 586, 7, GRAVY); c.circle(627, 590, 6, GRAVY)
-    c.ellipse(492, 470, 18, 13, GRAVY)                    # cheek splat
-    c.ellipse(706, 462, 15, 11, GRAVY)
-    # turkey drumstick clamped in the mouth, bone sticking out
-    c.ellipse(752, 530, 84, 56, TURKEY)
-    c.ellipse(736, 514, 58, 34, (206, 128, 66))
-    c.ellipse(700, 548, 40, 26, TURKEY_D)
-    c.line(820, 548, 884, 584, 22, WHITE)
-    c.circle(890, 574, 17, WHITE); c.circle(894, 600, 17, WHITE)
-    c.arc(600, 500, 62, 34, 0.35, 1.5, 8, INK)            # clamped mouth line
-    # tinsel garland caught around the neck
-    c.arc(600, 560, 168, 96, 0.35, 2.8, 17, PINE)
-    for i in range(7):
-        a = 0.55 + i * 0.34
-        ornament(c, 600 + 168 * math.cos(a), 560 + 96 * math.sin(a), 11,
-                 RED if i % 2 else GOLD)
-    # ornament dangling from one ear (second-glance detail)
-    c.line(404, 560, 396, 606, 4, GOLD)
-    ornament(c, 396, 626, 21, RED)
+def banner():
+    rect(96, 34, 832, 104, DARK)
+    rect(86, 24, 832, 104, CREAM)
+    rect(86, 24, 832, 10, RED)
+    rect(86, 118, 832, 10, RED)
+    text(512, 78, "I WAS ASLEEP.", 10, RED, shadow=(255, 205, 150))
 
 
-def paw_print(c, x, y, s=1.0):
-    c.ellipse(x, y, 17 * s, 13 * s, GRAVY + (200,))
-    for dx, dy in ((-20, -13), (-7, -19), (7, -19), (20, -13)):
-        c.ellipse(x + dx * s, y + dy * s, 7 * s, 9 * s, GRAVY + (200,))
+def dog():
+    # halo of innocence, tilted - the whole alibi in one ring
+    arc(512, 196, 118, 34, 0, 360, 15, (255, 205, 55))
+    arc(512, 196, 118, 34, 0, 360, 6, (255, 236, 150))
+    # raised surrender arms behind the head
+    line(300, 620, 196, 452, 74, GOLD_D)
+    line(724, 620, 828, 452, 74, GOLD_D)
+    # sweater torso stretched over the enormous belly
+    ellipse(512, 716, 316, 272, (168, 24, 36))          # outline shade
+    ellipse(512, 706, 306, 264, RED)
+    arc(512, 706, 292, 250, 195, 345, 13, (255, 240, 210), 170)
+    arc(512, 706, 262, 222, 200, 340, 10, (255, 240, 210), 120)
+    ellipse(512, 736, 224, 200, (255, 226, 188))         # cream belly patch
+    ellipse(452, 668, 120, 92, (255, 244, 220), 150)     # belly highlight
+    for by in (600, 676, 752):                      # straining buttons
+        ellipse(512, by, 15, 15, DARK)
+        ellipse(507, by - 5, 5, 5, (255, 255, 255), 220)
+    line(724, 640, 792, 606, 5, CREAM)                   # popped button thread
+    ellipse(812, 598, 17, 17, DARK)                      # button in flight
+    for mx, my in ((764, 570), (778, 600), (758, 630)):
+        line(mx - 34, my, mx, my - 8, 6, CREAM, 200)     # motion ticks
+    # ears
+    rellipse(300, 398, 72, 162, 18, BROWN)
+    rellipse(724, 398, 72, 162, -18, BROWN)
+    rellipse(312, 420, 40, 118, 18, GOLD_D)
+    rellipse(712, 420, 40, 118, -18, GOLD_D)
+    # head - big, golden, filling the frame
+    ellipse(512, 402, 228, 202, GOLD_D)
+    ellipse(512, 392, 220, 196, GOLD)
+    ellipse(430, 300, 110, 66, (250, 196, 110), 160)     # forehead light
+    # slipped Santa hat
+    poly([(580, 226), (758, 164), (724, 262), (606, 272)], RED)
+    rellipse(664, 248, 92, 30, -20, (255, 252, 246))
+    ellipse(768, 168, 38, 38, (255, 252, 246))
+    ellipse(754, 154, 14, 14, (255, 255, 255))
+    # muzzle
+    ellipse(512, 492, 132, 88, (255, 232, 196))
+    ellipse(512, 462, 48, 32, DARK)                      # nose
+    ellipse(494, 450, 15, 9, (255, 255, 255), 200)
+    arc(512, 492, 44, 34, 15, 80, 7, DARK)               # tiny innocent smile
+    arc(512, 492, 44, 34, 100, 165, 7, DARK)
+    ellipse(512, 540, 26, 14, PINK)                      # tongue tip, caught
+    # side-eye: pupils hard left and up, brows raised to the ceiling
+    for ex in (424, 600):
+        ellipse(ex, 378, 42, 50, (255, 255, 255))
+        ellipse(ex - 20, 362, 20, 24, DARK)
+        ellipse(ex - 27, 352, 7, 7, (255, 255, 255))
+        arc(ex, 322, 46, 26, 200, 335, 10, BROWN)
+    ellipse(352, 470, 40, 24, PINK, 130)                 # blush
+    ellipse(672, 470, 40, 24, PINK, 130)
+    line(268, 660, 198, 486, 78, GOLD)
+    line(756, 660, 826, 486, 78, GOLD)
+    line(238, 566, 214, 516, 88, RED)
+    line(786, 566, 810, 516, 88, RED)
+    # surrender paws, pads to the viewer
+    for px_, flip in ((188, 1), (836, -1)):
+        ellipse(px_, 424, 62, 72, GOLD)
+        ellipse(px_, 440, 34, 40, (255, 226, 188))
+        for tx in (-38, 0, 38):
+            ellipse(px_ + tx, 366, 17, 22, GOLD)
+            ellipse(px_ + tx, 368, 9, 12, PINK)
+        ellipse(px_, 448, 20, 24, PINK)
 
 
-def mess(c):
-    # picked-over turkey on its platter, left foreground
-    c.ellipse(232, 796, 168, 42, SILVER)
-    c.ellipse(232, 786, 168, 40, (226, 232, 238))
-    c.ellipse(232, 738, 126, 76, TURKEY)
-    c.ellipse(208, 712, 84, 46, (206, 128, 66))
-    c.ellipse(300, 756, 52, 36, TURKEY_D)                 # carved side
-    c.ellipse(306, 748, 36, 24, (240, 214, 176))          # exposed meat
-    c.line(140, 712, 92, 668, 20, WHITE)                  # remaining drumstick bone
-    c.circle(86, 660, 15, WHITE); c.circle(104, 652, 15, WHITE)
-    c.ellipse(150, 700, 44, 34, TURKEY_D)
-    for x, y in ((196, 782), (258, 790), (322, 778)):     # cranberries
-        c.circle(x, y, 11, (196, 30, 56)); c.circle(x - 3, y - 3, 3, WHITE)
-    # tilted candle, still lit, wax dripping
-    c.line(372, 716, 356, 640, 20, RED)
-    c.ellipse(356, 636, 26, 10, GOLD)
-    c.poly([(344, 622), (366, 622), (358, 592)], CARROT)
-    c.ellipse(355, 612, 6, 10, (255, 232, 140))
-    c.line(366, 646, 372, 686, 8, CREAM)
-    # plate the paw is planted on
-    c.ellipse(470, 838, 126, 40, WHITE)
-    c.ellipse(470, 832, 126, 38, (238, 240, 244))
-    c.ellipse(470, 832, 88, 26, (214, 220, 228))
-    c.ellipse(414, 824, 34, 17, (250, 238, 200))          # squashed mash
-    c.ellipse(530, 840, 40, 15, GRAVY)
-    # front legs reach onto the table; big paws land in the food
-    c.ellipse(500, 676, 62, 52, FUR)                      # shoulders
-    c.ellipse(706, 676, 62, 52, FUR)
-    c.line(492, 690, 452, 812, 84, FUR)
-    c.line(520, 700, 484, 806, 14, FUR_D)
-    c.ellipse(452, 826, 68, 36, FUR_L)
-    c.ellipse(452, 838, 68, 26, GRAVY + (110,))           # gravy-soaked paw
-    for dx in (-42, -15, 15, 42):
-        c.line(452 + dx, 806, 452 + dx, 836, 7, FUR_D)
-    c.line(716, 700, 796, 816, 84, FUR)
-    c.line(744, 710, 820, 812, 14, FUR_D)
-    c.ellipse(802, 830, 68, 36, FUR_L)
-    for dx in (-42, -15, 15, 42):
-        c.line(802 + dx, 810, 802 + dx, 840, 7, FUR_D)
-    # gravy paw-print trail across the cloth
-    paw_print(c, 356, 878, 0.95); paw_print(c, 560, 884, 1.05)
-    paw_print(c, 676, 862, 0.9); paw_print(c, 612, 792, 0.8)
-    # tipped gravy boat + spreading puddle, right
-    c.ellipse(908, 826, 96, 28, GRAVY)
-    c.ellipse(908, 820, 70, 20, GRAVY_D)
-    c.ellipse(910, 772, 72, 40, WHITE)                    # boat body, tipped
-    c.ellipse(910, 758, 62, 28, (224, 228, 234))
-    c.ellipse(916, 756, 48, 19, GRAVY)                    # gravy inside rim
-    c.poly([(968, 748), (1002, 730), (976, 776)], WHITE)  # spout
-    c.arc(844, 766, 24, 30, 1.2, 4.6, 11, SILVER)         # handle
-    c.ellipse(910, 806, 40, 14, SILVER)                   # foot
-    c.line(958, 772, 934, 816, 14, GRAVY)                 # pouring out
-    # fallen wine glass + wine splat
-    c.ellipse(150, 892, 84, 22, WINE + (215,))
-    c.line(196, 856, 262, 884, 9, (210, 226, 236))
-    c.ellipse(282, 888, 34, 20, (210, 226, 236, 150))
-    c.ellipse(196, 852, 30, 12, (210, 226, 236, 170))
-    # scattered peas, carrots, sprouts everywhere
-    for x, y in ((330, 856), (392, 884), (640, 846), (724, 884), (862, 884),
-                 (120, 830), (540, 762), (668, 752), (306, 822), (958, 856)):
-        c.circle(x, y, 10, PEA); c.circle(x - 3, y - 3, 3, (190, 240, 170))
-    for x, y, a in ((368, 828, 0.6), (606, 866, -0.4), (756, 772, 1.1),
-                    (188, 862, 0.2)):
-        c.line(x, y, x + 34 * math.cos(a), y + 34 * math.sin(a), 13, CARROT)
-    for x, y in ((428, 876), (700, 806), (96, 872)):
-        c.circle(x, y, 14, (110, 190, 96)); c.arc(x, y, 9, 9, 0, 6.29, 4, PINE)
-    # broken Christmas cracker, right foreground
-    c.line(846, 930, 902, 906, 30, PURP if False else (140, 84, 200))
-    c.line(924, 900, 978, 922, 30, (140, 84, 200))
-    c.line(884, 914, 902, 906, 34, GOLD); c.line(924, 900, 940, 906, 34, GOLD)
-    # stray ornament rolled onto the cloth
-    ornament(c, 652, 922, 20, BLUE)
+def table():
+    rect(0, 756, W, 268, (255, 248, 232))
+    for xx in range(0, W, 96):                           # tablecloth checks
+        rect(xx, 756, 30, 268, RED, 90)
+    rect(0, 756, W, 16, (226, 204, 170))
+    rect(0, 772, W, 8, RED)
+    # the empty platter - the crime scene, centre stage
+    ellipse(512, 856, 318, 84, SILVER_D)
+    ellipse(512, 846, 318, 84, SILVER)
+    ellipse(512, 846, 258, 62, (226, 233, 240))
+    ellipse(512, 846, 258, 62, (255, 255, 255), 60)
+    # one big licked-clean bone left in the middle of the empty platter
+    line(420, 852, 604, 826, 26, (240, 222, 188))
+    for bx, by in ((412, 838), (414, 866), (612, 812), (614, 840)):
+        ellipse(bx, by, 24, 24, (240, 222, 188))
+    arc(512, 846, 210, 48, 15, 120, 9, (255, 255, 255), 170)  # licked shine
+    arc(512, 846, 160, 36, 200, 300, 7, (255, 255, 255), 130)
+    # fork and knife flanking the platter, dinner formally ruined
+    line(150, 790, 196, 884, 12, SILVER_D)
+    for fx in (-14, 0, 14):
+        line(150 + fx, 790, 142 + fx, 756, 7, SILVER_D)
+    line(884, 786, 842, 882, 13, SILVER_D)
+    poly([(884, 786), (910, 742), (896, 800)], SILVER)
+    for gx, gy in ((580, 852), (612, 836), (560, 866), (640, 856)):
+        ellipse(gx, gy, 11, 11, (70, 170, 70))           # stray peas
+    for sx, sy, sr in ((470, 868, 20), (512, 880, 14), (660, 830, 12)):
+        ellipse(sx, sy, sr, sr // 2, (178, 24, 52), 220)  # cranberry splats
+    # overturned bowl + pea spill, left
+    poly([(66, 880), (86, 812), (196, 812), (216, 880)], (30, 150, 170))
+    ellipse(141, 880, 76, 18, (22, 116, 134))
+    for gx, gy in ((250, 892), (286, 908), (228, 918), (322, 892), (262, 940)):
+        ellipse(gx, gy, 12, 12, (70, 170, 70))
+        ellipse(gx - 4, gy - 4, 4, 4, (200, 255, 200))
+    # broken plate shards + tipped candle, right
+    poly([(796, 896), (880, 862), (896, 908)], (255, 255, 255))
+    poly([(852, 924), (940, 900), (928, 946)], (240, 244, 248))
+    poly([(806, 934), (866, 918), (852, 956)], (255, 255, 255))
+    rellipse(912, 824, 58, 20, -32, (255, 226, 160))
+    ellipse(958, 796, 12, 12, DARK)
+    # pawprint trail across the cloth, platter to edge
+    for tx, ty, flip in ((300, 962, 1), (392, 986, -1), (668, 966, -1),
+                         (756, 990, 1)):
+        ellipse(tx, ty, 22, 16, BROWN, 200)
+        for dx in (-20, 0, 20):
+            ellipse(tx + dx, ty - 22, 8, 10, BROWN, 200)
+    # sparkles of fake innocence
+    for sx, sy in ((252, 250), (788, 300), (180, 600), (852, 620)):
+        star(sx, sy, 20, (255, 236, 150))
+
+
+def downsample():
+    out = bytearray(W * H * 3)
+    for y in range(H):
+        r0 = (2 * y) * SW * 3
+        r1 = (2 * y + 1) * SW * 3
+        for x in range(W):
+            i0 = r0 + 6 * x
+            i1 = r1 + 6 * x
+            j = (y * W + x) * 3
+            out[j] = (px[i0] + px[i0 + 3] + px[i1] + px[i1 + 3]) // 4
+            out[j + 1] = (px[i0 + 1] + px[i0 + 4] + px[i1 + 1] + px[i1 + 4]) // 4
+            out[j + 2] = (px[i0 + 2] + px[i0 + 5] + px[i1 + 2] + px[i1 + 5]) // 4
+    return out
+
+
+def write_png(path, rgb):
+    raw = b''.join(b'\x00' + bytes(rgb[y * W * 3:(y + 1) * W * 3])
+                   for y in range(H))
+
+    def chunk(tag, data):
+        return (struct.pack('>I', len(data)) + tag + data
+                + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff))
+
+    png = (b'\x89PNG\r\n\x1a\n'
+           + chunk(b'IHDR', struct.pack('>IIBBBBB', W, H, 8, 2, 0, 0, 0))
+           + chunk(b'IDAT', zlib.compress(raw, 9))
+           + chunk(b'IEND', b''))
+    with open(path, 'wb') as f:
+        f.write(png)
+    return len(png)
+
+
+def validate(path, rgb, size):
+    assert size <= 1048576, f'PNG {size} bytes over 1 MiB gate'
+    with open(path, 'rb') as f:
+        head = f.read(24)
+    assert head[:8] == b'\x89PNG\r\n\x1a\n'
+    w, h = struct.unpack('>II', head[16:24])
+    assert (w, h) == (1024, 1024), f'dimensions {w}x{h}'
+    saturated = sum(1 for i in range(0, len(rgb), 3 * 7)
+                    if max(rgb[i:i + 3]) - min(rgb[i:i + 3]) > 80)
+    frac = saturated / (len(rgb) // 21)
+    assert frac > 0.30, f'saturated fraction {frac:.2f} too pale'
+    print(f'PASS {path}: {w}x{h}, {size} bytes, saturated {frac:.2f}')
 
 
 def main():
-    c = Canvas()
-    background(c)
-    tree(c)
-    dog(c)
-    table(c)
-    mess(c)
-    path = sys.argv[1] if len(sys.argv) > 1 else '/output/entry.png'
-    n = c.save(path)
-    print(f'wrote {path} {n} bytes')
+    background()
+    dog()
+    table()
+    banner()
+    rgb = downsample()
+    out = os.environ.get('OUTPUT_PATH', '/output/entry.png')
+    try:
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        size = write_png(out, rgb)
+    except OSError:
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           'entry.png')
+        size = write_png(out, rgb)
+    validate(out, rgb, size)
 
 
 if __name__ == '__main__':
